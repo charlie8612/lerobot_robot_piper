@@ -28,7 +28,7 @@ JOINT_LIMITS_DEG = {
     "joint_5": (-70.0, 70.0),
     "joint_6": (-120.0, 120.0),
 }
-GRIPPER_RANGE_MM = (0.0, 70.0)
+GRIPPER_RANGE_MM = (0.0, 100.0)  # hardware max_range_config=100 (was 70)
 
 JOINT_NAMES = ["joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"]
 
