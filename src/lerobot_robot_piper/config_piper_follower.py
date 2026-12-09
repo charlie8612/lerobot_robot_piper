@@ -58,17 +58,37 @@ class PiperFollowerBaseConfig:
 
     # Rest position in degrees (always degrees, converted internally if unit=rad).
     # Used by disconnect() before disabling torque; tune this for your physical setup.
+    # 2026-11-04: hand-placed pose from sysid rest trials (smooth, supported drop on disable).
     rest_position_deg: dict[str, float] = field(
         default_factory=lambda: {
-            "joint_1.pos": -0.25,
-            "joint_2.pos": -2.282,
-            "joint_3.pos": 2.225,
-            "joint_4.pos": 1.864,
-            "joint_5.pos": 29.4,
-            "joint_6.pos": 0.861,
-            "gripper.pos": 0.80,
+            "joint_1.pos": 0.113,
+            "joint_2.pos": -2.135,
+            "joint_3.pos": -0.377,
+            "joint_4.pos": 0.701,
+            "joint_5.pos": 33.602,
+            "joint_6.pos": 0.0,
+            "gripper.pos": 0.1,
         }
     )
+
+    # Safe moves (home on connect, rest on disconnect):
+    #   1. brake: for safe_move_brake_s the target follows the measured pose, so an arm that was moving
+    #      fast (policy / teleop) stops without snapping back to a stale target;
+    #   2. smoothstep joint-space path whose PEAK joint speed is safe_move_peak_deg_s;
+    #   3. watchdog: if a joint lags its command by > safe_move_track_deg for > safe_move_stuck_s
+    #      (blocked by the table / a person), the move stops and the arm holds where it is.
+    # Extra Ctrl-C during a safe move is ignored (logged), so the move always finishes.
+    safe_move_peak_deg_s: float = 30.0
+    safe_move_brake_s: float = 0.25
+    safe_move_track_deg: float = 20.0
+    safe_move_stuck_s: float = 0.4
+
+    # How disconnect() releases the arm once it is at rest_position_deg:
+    #   "damp"    = firmware quick stop (MotionCtrl_1 0x01): joints go into damping, the arm settles
+    #               slowly onto its support. connect() sends the resume (0x02) automatically next time.
+    #   "disable" = DisableArm (old behaviour): motors off, the arm drops undamped.
+    # If the rest move was blocked, neither is done: the arm stays enabled and holding.
+    final_stop: str = "damp"
 
     # Log each policy inference chunk to console
     log_inference: bool = False

@@ -1,5 +1,8 @@
+import contextlib
 import logging
 import math
+import signal
+import threading
 import time
 from functools import cached_property
 from typing import Any
@@ -10,6 +13,7 @@ from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot.processor import RobotAction, RobotObservation
 from lerobot.robots.robot import Robot
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.errors import DeviceNotConnectedError
 
 from .config_piper_follower import PiperFollowerConfig
 
@@ -112,16 +116,11 @@ class PiperFollower(Robot):
 
         self.piper = C_PiperInterface_V2(self.config.can_port)
         self.piper.ConnectPort()
+        self._resume_if_estopped()
 
         # Enable all motors using EnablePiper (blocks until confirmed)
         logger.info("Enabling Piper arm...")
-        enable_attempts = 0
-        while not self.piper.EnablePiper():
-            time.sleep(0.01)
-            enable_attempts += 1
-            if enable_attempts > 500:
-                raise RuntimeError("Failed to enable Piper arm after 5 seconds")
-        logger.info("Piper arm enabled.")
+        self._enable_confirmed()
 
         # Prevent startup rush: the arm controller remembers the last
         # JointCtrl target from the previous session. If we enable MOVE_J
@@ -160,27 +159,94 @@ class PiperFollower(Robot):
             self._move_to_home()
 
     def _move_to_home(self) -> None:
-        """Smoothstep interpolation to home position after connect."""
+        """Safe move (brake, peak-speed smoothstep, watchdog) to home_position_deg after connect."""
         logger.info("Moving to home position...")
         try:
-            keys = [f"{n}.pos" for n in JOINT_NAMES] + ["gripper.pos"]
-            current = self._get_current_deg()
-            target = self.config.home_position_deg
-
-            max_delta = max(abs(target[k] - current[k]) for k in keys)
-            duration = max(max_delta / self._SAFE_SPEED, self._MIN_DURATION)
-
-            steps = max(int(duration * self._CONTROL_RATE), 1)
-            dt = 1.0 / self._CONTROL_RATE
-            for i in range(steps):
-                t = (i + 1) / steps
-                t = t * t * (3 - 2 * t)  # smoothstep
-                action = {k: current[k] + t * (target[k] - current[k]) for k in keys}
-                self._send_action_deg(action)
-                time.sleep(dt)
-            logger.info("Home position reached.")
+            res = self._safe_move(self.config.home_position_deg, "home")
+            logger.info("Home move: %s", res)
         except Exception as e:
             logger.warning("Failed to reach home position: %s", e)
+
+    def _arm_status(self, wait_s: float = 2.0):
+        """Fresh 0x2A1 status (ctrl_mode, arm_status), or None if no feedback arrived within wait_s."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < wait_s:
+            try:
+                st = self.piper.GetArmStatus()
+                if float(getattr(st, "time_stamp", 0) or 0) > 0:
+                    return int(st.arm_status.ctrl_mode), int(st.arm_status.arm_status)
+            except Exception as e:
+                logger.debug("arm status unavailable: %s", e)
+            time.sleep(0.05)
+        return None
+
+    def _resume_if_estopped(self) -> None:
+        """If the arm reports e-stop (arm_status 0x01, e.g. left in damping by final_stop="damp"),
+        send the resume (MotionCtrl_1 emergency_stop=0x02). Waits for real status feedback first."""
+        st = self._arm_status(2.0)
+        if st is None:
+            logger.warning(
+                "No arm status feedback in 2 s: sending resume (0x02) anyway."
+            )
+        elif st[1] != 0x01:
+            return
+        else:
+            logger.warning(
+                "Piper reports E-STOP (damping): sending resume (0x02) before enabling."
+            )
+        self.piper.MotionCtrl_1(0x02, 0, 0)
+        time.sleep(0.5)
+
+    def _enable_confirmed(self, timeout_s: float = 5.0, stable_s: float = 1.0) -> None:
+        """Re-send EnableArm(7) until all six joint drivers report enabled continuously for stable_s.
+        (EnablePiper() alone returned a stale True right after the damping stop, then the drivers dropped out.)"""
+        t0 = time.monotonic()
+        ok_since = None
+        last_send = -1.0
+        sends = 0
+        en = None
+        while time.monotonic() - t0 < timeout_s:
+            now = time.monotonic()
+            try:
+                en = list(self.piper.GetArmEnableStatus())
+            except Exception as e:
+                logger.debug("enable status unavailable: %s", e)
+                en = None
+            if en is not None and len(en) == 6 and all(en) and sends > 0:
+                ok_since = ok_since or now
+                if now - ok_since >= stable_s:
+                    logger.info(
+                        "Piper arm enabled (all 6 joint drivers on for %.1f s, %d enable command(s)).",
+                        stable_s,
+                        sends,
+                    )
+                    return
+            else:
+                ok_since = None
+                if now - last_send >= 0.2:
+                    self.piper.EnableArm(7)
+                    last_send = now
+                    sends += 1
+            time.sleep(0.02)
+        raise RuntimeError(
+            f"Failed to enable all 6 Piper joint drivers in {timeout_s:.0f} s (status {en})"
+        )
+
+    def _check_enabled(self) -> None:
+        """Called from send_action: re-enable if a joint driver dropped out (joints would silently stop following)."""
+        now = time.monotonic()
+        if now - getattr(self, "_en_check_t", 0.0) < 0.25:
+            return
+        self._en_check_t = now
+        try:
+            en = list(self.piper.GetArmEnableStatus())
+        except Exception:
+            return
+        if len(en) == 6 and not all(en):
+            if now - getattr(self, "_en_warn_t", 0.0) > 2.0:
+                logger.warning("Joint driver(s) not enabled %s: re-enabling.", en)
+                self._en_warn_t = now
+            self.piper.EnableArm(7)
 
     def calibrate(self) -> None:
         pass
@@ -188,20 +254,23 @@ class PiperFollower(Robot):
     def configure(self) -> None:
         pass
 
-    @check_if_not_connected
-    def get_observation(self) -> RobotObservation:
+    def _read_arm_deg(self) -> dict[str, float]:
+        """Joint angles (deg) + gripper (mm) straight from CAN. Never touches cameras,
+        so it keeps working when a camera dies (needed for the safe return to rest)."""
         joint_msgs = self.piper.GetArmJointMsgs()
         gripper_msgs = self.piper.GetArmGripperMsgs()
-
         js = joint_msgs.joint_state
-        # SDK returns 0.001 degree; convert to degrees first
-        j1 = js.joint_1 / 1000.0
-        j2 = js.joint_2 / 1000.0
-        j3 = js.joint_3 / 1000.0
-        j4 = js.joint_4 / 1000.0
-        j5 = js.joint_5 / 1000.0
-        j6 = js.joint_6 / 1000.0
-        grip = gripper_msgs.gripper_state.grippers_angle / 1000.0
+        # SDK returns 0.001 degree / 0.001 mm
+        vals = [js.joint_1, js.joint_2, js.joint_3, js.joint_4, js.joint_5, js.joint_6]
+        out = {f"{n}.pos": v / 1000.0 for n, v in zip(JOINT_NAMES, vals)}
+        out["gripper.pos"] = gripper_msgs.gripper_state.grippers_angle / 1000.0
+        return out
+
+    @check_if_not_connected
+    def get_observation(self) -> RobotObservation:
+        arm = self._read_arm_deg()
+        j1, j2, j3, j4, j5, j6 = (arm[f"{n}.pos"] for n in JOINT_NAMES)
+        grip = arm["gripper.pos"]
 
         if self.config.unit == "rad":
             j1 = math.radians(j1)
@@ -229,6 +298,11 @@ class PiperFollower(Robot):
 
     @check_if_not_connected
     def send_action(self, action: RobotAction) -> RobotAction:
+        return self._send_action_impl(action)
+
+    def _send_action_impl(self, action: RobotAction) -> RobotAction:
+        """send_action without the connected-check (which also requires every camera),
+        so the safe return to rest still works after a camera failure."""
         goal = {
             key.removesuffix(".pos"): val
             for key, val in action.items()
@@ -246,26 +320,16 @@ class PiperFollower(Robot):
         # Clamp to joint limits (always in degrees)
         goal = clamp_to_limits(goal)
 
+        self._check_enabled()
+
         # Safety: limit relative movement per step (in degrees)
         if self.config.max_relative_target is not None:
-            # get_observation returns in configured unit, convert to deg for comparison
-            current_obs = self.get_observation()
+            # current arm state in deg/mm, read from CAN only (no camera dependency)
             max_delta = self.config.max_relative_target
             if self.config.unit == "rad":
                 max_delta = math.degrees(max_delta)
-            current_deg: dict[str, float] = {}
-            for name in JOINT_NAMES:
-                key = f"{name}.pos"
-                if key in current_obs:
-                    current = current_obs[key]
-                    current_deg[name] = (
-                        math.degrees(current) if self.config.unit == "rad" else current
-                    )
-            if "gripper.pos" in current_obs:
-                grip = current_obs["gripper.pos"]
-                current_deg["gripper"] = (
-                    grip * 1000.0 if self.config.unit == "rad" else grip
-                )
+            arm = self._read_arm_deg()
+            current_deg = {k.removesuffix(".pos"): v for k, v in arm.items()}
             goal = apply_slew_limit(goal, current_deg, max_delta)
 
         if self.config.use_mit_mode:
@@ -296,37 +360,43 @@ class PiperFollower(Robot):
             f"{name}.pos": goal.get(name, 0.0) for name in JOINT_NAMES + ["gripper"]
         }
 
-    @check_if_not_connected
     def disconnect(self) -> None:
-        # Move to rest position before disabling to prevent the arm from dropping
-        self._move_to_rest()
+        # Not decorated with @check_if_not_connected: is_connected also requires every camera,
+        # and a dead camera must NOT stop the arm from returning to rest before power-off.
+        if not self._is_connected or self.piper is None:
+            raise DeviceNotConnectedError(
+                f"{self.__class__.__name__} is not connected."
+            )
+        # Move to rest position before releasing the arm to prevent it from dropping
+        res = self._move_to_rest()
 
-        if self.piper is not None:
+        if res == "blocked":
+            logger.error(
+                "Rest move was BLOCKED: the arm is left ENABLED and holding where it is. "
+                "Support it and power it off by hand."
+            )
+        elif self.config.final_stop == "damp" and res == "ok":
+            self._damp_and_wait()
+            self.piper.GripperCtrl(0, 0, 0x00, 0)
+        else:  # "disable", or the rest move failed (CAN error): old behaviour
             self.piper.DisableArm()
             self.piper.GripperCtrl(0, 0, 0x00, 0)
         for cam in self.cameras.values():
-            cam.disconnect()
+            try:
+                cam.disconnect()
+            except Exception as e:  # dead camera: still finish shutting the rest down
+                logger.warning("camera disconnect failed: %s", e)
         self._is_connected = False
         logger.info("PiperFollower disconnected.")
 
-    _SAFE_SPEED = 30.0  # deg/s
     _CONTROL_RATE = 100.0  # Hz
     _MIN_DURATION = 0.3  # seconds
+    _SETTLE_DEG = 1.0
+    _SETTLE_S = 1.5
 
     def _get_current_deg(self) -> dict[str, float]:
-        """Get current joint positions in degrees, regardless of unit config."""
-        obs = self.get_observation()
-        keys = [f"{n}.pos" for n in JOINT_NAMES] + ["gripper.pos"]
-        current = {}
-        for k in keys:
-            v = obs[k]
-            if self.config.unit == "rad":
-                if k == "gripper.pos":
-                    v = v * 1000.0  # meters → mm
-                else:
-                    v = math.degrees(v)
-            current[k] = v
-        return current
+        """Current joint positions in degrees (gripper mm). CAN only, no cameras."""
+        return self._read_arm_deg()
 
     def _send_action_deg(self, action_deg: dict[str, float]) -> None:
         """Send action in degrees, converting if unit=rad."""
@@ -339,27 +409,136 @@ class PiperFollower(Robot):
                     action[k] = math.radians(v)
         else:
             action = action_deg
-        self.send_action(action)
+        self._send_action_impl(action)
 
-    def _move_to_rest(self) -> None:
-        """Smoothstep interpolation to rest position before disconnect."""
-        logger.info("Moving to rest position...")
+    @contextlib.contextmanager
+    def _shield_sigint(self, label: str):
+        """During a safe move, Ctrl-C only logs a message instead of aborting the move half-way
+        (main thread only; signal handlers cannot be changed from other threads)."""
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+
+        def _handler(*_):
+            logger.warning(
+                "Ctrl-C ignored: moving to %s, please wait (cut the power for an emergency).",
+                label,
+            )
+
+        prev = signal.signal(signal.SIGINT, _handler)
         try:
-            keys = [f"{n}.pos" for n in JOINT_NAMES] + ["gripper.pos"]
+            yield
+        finally:
+            signal.signal(signal.SIGINT, prev)
+
+    def _safe_move(self, target: dict[str, float], label: str) -> str:
+        """Brake, then smoothstep (deg/mm) to ``target`` with peak joint speed
+        ``safe_move_peak_deg_s``, watching tracking error. Returns "ok" or "blocked"."""
+        cfg = self.config
+        keys = [f"{n}.pos" for n in JOINT_NAMES] + ["gripper.pos"]
+        jkeys = keys[:6]
+        dt = 1.0 / self._CONTROL_RATE
+        # what the arm can actually reach (send_action clamps to the limits; e.g. rest joint_2 -2.1 -> 0.0)
+        clamped = clamp_to_limits(
+            {k.removesuffix(".pos"): v for k, v in target.items()}
+        )
+        target = {k: clamped[k.removesuffix(".pos")] for k in keys}
+        with self._shield_sigint(label):
+            # 1. brake: target follows the measured pose
             current = self._get_current_deg()
-            target = self.config.rest_position_deg
+            t_end = time.monotonic() + cfg.safe_move_brake_s
+            while time.monotonic() < t_end:
+                current = self._get_current_deg()
+                self._send_action_deg(current)
+                time.sleep(dt)
 
-            max_delta = max(abs(target[k] - current[k]) for k in keys)
-            duration = max(max_delta / self._SAFE_SPEED, self._MIN_DURATION)
-
+            # 2. smoothstep, peak speed = 1.5 x mean speed
+            max_delta = max(abs(target[k] - current[k]) for k in jkeys)
+            duration = max(
+                1.5 * max_delta / cfg.safe_move_peak_deg_s, self._MIN_DURATION
+            )
             steps = max(int(duration * self._CONTROL_RATE), 1)
-            dt = 1.0 / self._CONTROL_RATE
+            lag_since = None
+            t_next = time.monotonic()
             for i in range(steps):
                 t = (i + 1) / steps
                 t = t * t * (3 - 2 * t)  # smoothstep
                 action = {k: current[k] + t * (target[k] - current[k]) for k in keys}
                 self._send_action_deg(action)
+                # 3. watchdog
+                now_deg = self._get_current_deg()
+                lag = max(abs(now_deg[k] - action[k]) for k in jkeys)
+                if lag > cfg.safe_move_track_deg:
+                    lag_since = lag_since or time.monotonic()
+                    if time.monotonic() - lag_since > cfg.safe_move_stuck_s:
+                        hold = self._get_current_deg()
+                        self._send_action_deg(hold)
+                        worst = max(jkeys, key=lambda k: abs(now_deg[k] - action[k]))
+                        logger.error(
+                            "Move to %s BLOCKED: %s lags its command by %.0f deg; holding here.",
+                            label,
+                            worst.removesuffix(".pos"),
+                            lag,
+                        )
+                        return "blocked"
+                else:
+                    lag_since = None
+                t_next += dt
+                time.sleep(max(0.0, t_next - time.monotonic()))
+
+            # settle (watchdog still on: a short / fast path can end before the stuck time)
+            t_end = time.monotonic() + self._SETTLE_S
+            while time.monotonic() < t_end:
+                self._send_action_deg(dict(target))
+                now_deg = self._get_current_deg()
+                err = max(abs(now_deg[k] - target[k]) for k in jkeys)
+                if err < self._SETTLE_DEG:
+                    break
+                if err > cfg.safe_move_track_deg:
+                    lag_since = lag_since or time.monotonic()
+                    if time.monotonic() - lag_since > cfg.safe_move_stuck_s:
+                        self._send_action_deg(self._get_current_deg())
+                        logger.error(
+                            "Move to %s BLOCKED while settling (error %.0f deg); holding here.",
+                            label,
+                            err,
+                        )
+                        return "blocked"
+                else:
+                    lag_since = None
                 time.sleep(dt)
-            logger.info("Rest position reached.")
+            err = max(abs(self._get_current_deg()[k] - target[k]) for k in jkeys)
+            logger.info("Reached %s (max joint error %.2f deg).", label, err)
+            return "ok"
+
+    def _move_to_rest(self) -> str:
+        """Safe move to rest_position_deg before releasing the arm. Returns "ok", "blocked" or "failed"."""
+        logger.info("Moving to rest position...")
+        try:
+            return self._safe_move(self.config.rest_position_deg, "rest")
         except Exception as e:
             logger.warning("Failed to reach rest position: %s", e)
+            return "failed"
+
+    def _damp_and_wait(self, max_s: float = 4.0, still_deg: float = 0.2) -> None:
+        """Firmware quick stop (damping), then wait until the arm has settled (or max_s)."""
+        jkeys = [f"{n}.pos" for n in JOINT_NAMES]
+        start = self._get_current_deg()
+        self.piper.MotionCtrl_1(0x01, 0, 0)
+        t0 = time.monotonic()
+        prev = start
+        while time.monotonic() - t0 < max_s:
+            time.sleep(0.25)
+            cur = self._get_current_deg()
+            if (
+                max(abs(cur[k] - prev[k]) for k in jkeys) < still_deg
+                and time.monotonic() - t0 > 0.5
+            ):
+                break
+            prev = cur
+        end = self._get_current_deg()
+        logger.info(
+            "Damping: settled after %.1fs, joint change %s deg (connect() resumes it next time).",
+            time.monotonic() - t0,
+            [round(end[k] - start[k], 1) for k in jkeys],
+        )

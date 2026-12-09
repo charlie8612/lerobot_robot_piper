@@ -14,6 +14,11 @@ logger = logging.getLogger(__name__)
 
 def _follower_worker(config_dict, pipe):
     """Subprocess entry point for PiperFollower."""
+    import signal
+
+    # Ctrl-C reaches the whole process group. Without this the worker dies on KeyboardInterrupt
+    # inside pipe.recv() and the arm is never moved to rest; the parent drives the shutdown instead.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     from .config_piper_follower import PiperFollowerConfig
     from .piper_follower import PiperFollower
 
